@@ -348,30 +348,55 @@ export async function POST(request: Request): Promise<Response> {
       }
 
       // -----------------------------------------------------------------------
-      // Matrix crosspoint gain — FC=12 ROUTING
+      // Matrix crosspoint — FC=12 ROUTING
       // Body: [float32 gain_dB LE][uint8 active_flag]
       // chx = output channel (0-3), segment = source input index (0-3)
+      //
+      // One write always carries BOTH fields. Changing only one of them must
+      // therefore send the other one's current value, read fresh from the amp.
+      // Before 2026-12-18 these were hardcoded (gain write forced active=1,
+      // toggle forced 0 dB), so setting a level switched the crosspoint and
+      // switching it wiped the level.
       // -----------------------------------------------------------------------
-      case "matrixGain": {
-        const payload = Buffer.alloc(5);
-        payload.writeFloatLE(value, 0);
-        payload.writeUInt8(1, 4); // keep active when changing gain
-        await device.sendControl(FuncCode.ROUTING, channel, payload, 1 /* Output */, 0, body.source);
-        break;
-      }
-
-      // -----------------------------------------------------------------------
-      // Matrix crosspoint active toggle — FC=12 ROUTING
-      // Body: [float32 gain_dB LE][uint8 active_flag]
-      // When deactivating, send current gain with active=0.
-      // When activating, send 0 dB gain with active=1.
-      // -----------------------------------------------------------------------
+      case "matrixGain":
       case "matrixActive": {
+        const source = body.source;
+        let current: { gain: number; active: boolean } | undefined;
+        try {
+          const hex = (await ampController.requestFC27(mac, 0)).toString("hex");
+          current = parseFC27Channels(hex, undefined, channelCount)[channel]?.matrix[source];
+        } catch {
+          current = undefined;
+        }
+        if (!current) {
+          // Never write blind: without the other field's value this would
+          // overwrite it with a guess.
+          return Response.json(
+            {
+              error: `Matrix (Kanal ${channel}) nicht geschrieben: aktueller Zustand des Amps nicht lesbar. Bitte erneut versuchen.`,
+              mac,
+              action,
+              channel,
+              value
+            },
+            { status: 502 }
+          );
+        }
+
+        const gain = action === "matrixGain" ? (value as number) : current.gain;
+        const active = action === "matrixActive" ? Boolean(value) : current.active;
         const payload = Buffer.alloc(5);
-        payload.writeFloatLE(0, 0); // gain=0 dB (caller can set gain separately)
-        payload.writeUInt8(value ? 1 : 0, 4);
-        await device.sendControl(FuncCode.ROUTING, channel, payload, 1 /* Output */, 0, body.source);
-        break;
+        payload.writeFloatLE(gain, 0);
+        payload.writeUInt8(active ? 1 : 0, 4);
+
+        const verified = await applyVerifiedControl(
+          () => device.sendControl(FuncCode.ROUTING, channel, payload, 1 /* Output */, 0, source),
+          (c) => {
+            const cell = c.matrix[source];
+            return !!cell && cell.active === active && Math.abs(cell.gain - gain) <= 0.01;
+          }
+        );
+        return respondVerified(verified);
       }
 
       // -----------------------------------------------------------------------

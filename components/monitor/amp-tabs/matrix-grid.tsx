@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChannelParams } from "@/stores/AmpStore";
 import { useAmpActions } from "@/hooks/useAmpActions";
 import { MATRIX_GAIN_MAX_DB, MATRIX_GAIN_MIN_DB } from "@/lib/constants";
@@ -19,6 +19,11 @@ function MatrixCell({
   onGainChange: (db: number) => void;
 }) {
   const [draft, setDraft] = useState(String(gain));
+  const inputRef = useRef<HTMLInputElement>(null);
+  // True when the press that ends in this click started while the gain field
+  // was being edited. That click is the user leaving the field (blur commits
+  // the gain); it must not also toggle the crosspoint.
+  const editingAtPress = useRef(false);
 
   useEffect(() => {
     setDraft(String(gain));
@@ -52,7 +57,16 @@ function MatrixCell({
     <div
       role="button"
       tabIndex={0}
-      onClick={onToggleActive}
+      onPointerDown={() => {
+        editingAtPress.current = document.activeElement === inputRef.current;
+      }}
+      onClick={() => {
+        if (editingAtPress.current) {
+          editingAtPress.current = false;
+          return;
+        }
+        onToggleActive();
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -66,11 +80,14 @@ function MatrixCell({
           : "border-border bg-card text-muted-foreground hover:bg-muted/30 hover:border-primary/40"
       }`}
     >
-      <span className={`text-[9px] font-semibold uppercase tracking-wider ${active ? "text-primary" : "text-muted-foreground"}`}>
+      <span
+        className={`text-[9px] font-semibold uppercase tracking-wider ${active ? "text-primary" : "text-muted-foreground"}`}
+      >
         {active ? "An" : "Aus"}
       </span>
       <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
         <input
+          ref={inputRef}
           type="number"
           step={0.5}
           min={MATRIX_GAIN_MIN_DB}

@@ -672,8 +672,8 @@ export function applySimulatedAction(mac: string, body: AmpActionRequest): boole
       if (channelState) {
         const source = Math.round(body.source);
         if (source >= 0 && source < channelState.matrix.length) {
+          // Gain only — the on/off state is a separate control (as on the real amp).
           channelState.matrix[source].gain = clamp(body.value, -80, 12);
-          channelState.matrix[source].active = true;
         }
       }
       return true;
