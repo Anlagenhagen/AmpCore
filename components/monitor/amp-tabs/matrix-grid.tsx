@@ -68,6 +68,10 @@ function MatrixCell({
         onToggleActive();
       }}
       onKeyDown={(e) => {
+        // Keys typed into the gain field bubble up to here. Enter in that field
+        // means "confirm the dB value" and must not also toggle the crosspoint
+        // (it did: typing 6 dB + Enter switched an active cell off).
+        if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           onToggleActive();
