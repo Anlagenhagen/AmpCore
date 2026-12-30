@@ -1,12 +1,24 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, net, session, shell } = require("electron");
 // Handle Squirrel.Windows events and shortcut creation
 if (require("electron-squirrel-startup")) app.quit();
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const netSocket = require("net");
 const { name: packageName, version: packageVersion } = require("../package.json");
 
-const PORT = process.env.ELECTRON_DEV ? 3000 : 3002;
+// Production port. Deliberately unusual: 3002 collided with local dev/test
+// servers (e.g. a Docker container on 127.0.0.1:3002 shadowed AmpCore's
+// *:3002 for every "localhost" request, so the window got that server's 401).
+const PORT = process.env.ELECTRON_DEV ? 3000 : 47454;
+// Prod binds and loads loopback only: no LAN exposure of the amp control API,
+// and a second server on the same port fails loudly (EADDRINUSE) instead of
+// silently shadowing us.
+const HOST = process.env.ELECTRON_DEV ? "localhost" : "127.0.0.1";
+const APP_URL = `http://${HOST}:${PORT}`;
+// Origin the UI used before the port change; its localStorage (amp list,
+// selected project, tabs, language) is copied over once — see migrateLocalStorage.
+const LEGACY_ORIGIN = "http://localhost:3002";
 const MIN_SPLASH_MS = 900;
 const MAIN_READY_TIMEOUT_MS = 12000;
 const isDev = !!process.env.ELECTRON_DEV;
@@ -46,7 +58,7 @@ if (!gotSingleInstanceLock) {
 function restoreMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createMainWindow();
-    mainWindow.loadURL(`http://localhost:${PORT}`).catch((err) => {
+    mainWindow.loadURL(APP_URL).catch((err) => {
       console.error("Failed to reload app URL after window loss:", err);
     });
     mainWindow.show();
@@ -55,7 +67,7 @@ function restoreMainWindow() {
 
   const wc = mainWindow.webContents;
   if (!wc || wc.isDestroyed() || wc.isCrashed()) {
-    mainWindow.loadURL(`http://localhost:${PORT}`).catch((err) => {
+    mainWindow.loadURL(APP_URL).catch((err) => {
       console.error("Failed to reload app URL after renderer loss:", err);
     });
   }
@@ -82,7 +94,7 @@ function waitForDevServer() {
   return new Promise((resolve) => {
     const poll = () => {
       http
-        .get(`http://localhost:${PORT}/`, (res) => {
+        .get(`${APP_URL}/`, (res) => {
           if (res.statusCode < 500) resolve();
           else setTimeout(poll, 300);
         })
@@ -99,6 +111,9 @@ async function startServer() {
   const standaloneDir = path.join(appRoot, ".next", "standalone");
   process.env.APP_USER_DATA = app.getPath("userData");
   process.env.PORT = String(PORT);
+  process.env.HOSTNAME = HOST;
+
+  await assertPortFree();
 
   // The standalone server.js calls process.chdir(__dirname) which fails
   // inside an asar archive. Override chdir to silently ignore asar paths.
@@ -115,7 +130,7 @@ async function startServer() {
   await new Promise((resolve) => {
     const poll = () => {
       http
-        .get(`http://localhost:${PORT}/`, (res) => {
+        .get(`${APP_URL}/`, (res) => {
           if (res.statusCode < 500) resolve();
           else setTimeout(poll, 200);
         })
@@ -123,6 +138,75 @@ async function startServer() {
     };
     poll();
   });
+}
+
+/** Fail with a clear message if another program already holds our port. */
+function assertPortFree() {
+  return new Promise((resolve, reject) => {
+    const probe = netSocket.createServer();
+    probe.once("error", (err) => {
+      if (err && err.code === "EADDRINUSE") {
+        reject(new Error(`Port ${PORT} ist schon von einem anderen Programm belegt. Bitte dieses Programm beenden und AmpCore neu starten.`));
+      } else {
+        reject(err);
+      }
+    });
+    probe.once("listening", () => probe.close(() => resolve()));
+    probe.listen(PORT, HOST);
+  });
+}
+
+// --- One-time localStorage migration --------------------------------------
+
+const MIGRATE_PATH = "/__ampcore_migrate__";
+
+/**
+ * Copy the renderer's localStorage from the old origin (localhost:3002) to the
+ * new one, once. localStorage is keyed by origin, so without this the port
+ * change would make the UI forget the amp list, selected project and tabs.
+ *
+ * Both origins are opened in a hidden window whose requests to MIGRATE_PATH are
+ * answered here with an empty page — no server has to run on either port, and
+ * nothing of the real app is loaded. Keys already present at the new origin are
+ * never overwritten. A failure is logged and the app starts normally.
+ */
+async function migrateLocalStorage() {
+  if (isDev) return;
+  const marker = path.join(app.getPath("userData"), "storage", `.localstorage-migrated-${PORT}`);
+  if (fs.existsSync(marker)) return;
+
+  const ses = session.defaultSession;
+  const blankPage = "<!doctype html><title>migrate</title>";
+  ses.protocol.handle("http", (request) => {
+    const url = new URL(request.url);
+    if (url.pathname === MIGRATE_PATH) {
+      return new Response(blankPage, { headers: { "content-type": "text/html" } });
+    }
+    return net.fetch(request, { bypassCustomProtocolHandlers: true });
+  });
+
+  const win = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, sandbox: true } });
+  try {
+    await win.loadURL(`${LEGACY_ORIGIN}${MIGRATE_PATH}`);
+    const old = await win.webContents.executeJavaScript(
+      "(() => { const o = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); o[k] = localStorage.getItem(k); } return o; })()"
+    );
+    const count = old && typeof old === "object" ? Object.keys(old).length : 0;
+    if (count > 0) {
+      await win.loadURL(`${APP_URL}${MIGRATE_PATH}`);
+      const copied = await win.webContents.executeJavaScript(
+        `((data) => { let n = 0; for (const [k, v] of Object.entries(data)) { if (localStorage.getItem(k) === null) { localStorage.setItem(k, v); n++; } } return n; })(${JSON.stringify(old)})`
+      );
+      console.log(`localStorage migration: ${copied}/${count} keys copied from ${LEGACY_ORIGIN} to ${APP_URL}`);
+    }
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, `${new Date().toISOString()} keys=${count}\n`);
+  } catch (err) {
+    console.error("localStorage migration failed (app continues):", err);
+  } finally {
+    if (!win.isDestroyed()) win.destroy();
+    ses.protocol.unhandle("http");
+  }
 }
 
 // --- Window ---------------------------------------------------------------
@@ -218,7 +302,7 @@ function createMainWindow() {
     console.error(`Load failed (${errorDescription}), retry ${reloadAttempts}/${MAX_RELOAD_ATTEMPTS} in ${delayMs}ms`);
     setTimeout(() => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      mainWindow.loadURL(`http://localhost:${PORT}`).catch(() => {
+      mainWindow.loadURL(APP_URL).catch(() => {
         // Swallowed on purpose: the next did-fail-load drives the next retry.
       });
     }, delayMs);
@@ -237,7 +321,7 @@ function createMainWindow() {
     console.error(`Renderer gone (${details.reason}), reloading window`);
     setTimeout(() => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      mainWindow.loadURL(`http://localhost:${PORT}`).catch((err) => {
+      mainWindow.loadURL(APP_URL).catch((err) => {
         console.error("Failed to reload after renderer loss:", err);
       });
     }, 500);
@@ -450,11 +534,13 @@ app.whenReady().then(() => {
   createMainWindow();
   setSplashStatus(isDev ? "Waiting for development server..." : "Starting local server...");
   const splashShownAt = Date.now();
-  const serverReady = isDev ? waitForDevServer() : startServer();
+  const serverReady = isDev
+    ? waitForDevServer()
+    : migrateLocalStorage().then(() => startServer());
 
   serverReady
     .then(async () => {
-      const url = `http://localhost:${PORT}`;
+      const url = APP_URL;
       setSplashStatus("Loading interface...");
 
       if (!mainWindow || mainWindow.isDestroyed()) return;
